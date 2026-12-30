@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+from datetime import date, datetime
 
 from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
@@ -13,14 +14,16 @@ from bot.keyboards import (
     MAIN_MENU_BUTTONS,
     cancel_inline_keyboard,
     main_menu_keyboard,
+    recall_comment_keyboard,
     return_comment_keyboard,
     return_games_keyboard,
 )
-from bot.states import ReturnGameStates
+from bot.states import RecallResponseStates, ReturnGameStates
 from bot.utils import (
     format_date_full,
     format_user_html,
     notify_admins,
+    parse_due_date,
     send_photo_report,
     toggle_selection,
 )
@@ -327,4 +330,183 @@ async def process_return_comment_invalid(message: Message) -> None:
     await message.answer(
         "Напишите текстовый комментарий или нажмите «Всё ок, без комментария»:",
         reply_markup=return_comment_keyboard(),
+    )
+
+
+# --- Forced early return (recall) response flow ---
+
+
+@router.callback_query(F.data.startswith("recall:soon:"))
+async def cb_recall_soon_start(
+    callback: CallbackQuery,
+    state: FSMContext,
+    db: Storage,
+) -> None:
+    loan_id = int(callback.data.split(":")[2])
+    loans = await db.get_user_active_loans(callback.from_user.id)
+    loan = next((x for x in loans if x.id == loan_id), None)
+    if loan is None:
+        await callback.answer("Эта игра уже возвращена.", show_alert=True)
+        if callback.message:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        return
+
+    await state.clear()
+    await state.set_state(RecallResponseStates.waiting_date)
+    await state.update_data(recall_loan_id=loan.id, recall_game_name=loan.game_name)
+    await callback.answer()
+    if callback.message:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer(
+            f"📅 <b>Ближайшая дата возврата</b>\n\n"
+            f"Игра: <b>{html.escape(loan.game_name)}</b>\n\n"
+            f"Напишите ближайшую дату, когда сможете вернуть игру быстрее "
+            f"(в формате <code>ДД.ММ</code> или <code>ДД.ММ.ГГГГ</code>):",
+            parse_mode="HTML",
+            reply_markup=cancel_inline_keyboard(),
+        )
+
+
+@router.message(RecallResponseStates.waiting_date, F.text, ~F.text.in_(MAIN_MENU_BUTTONS))
+async def process_recall_date(
+    message: Message,
+    state: FSMContext,
+    config: Config,
+) -> None:
+    today = datetime.now(config.timezone).date()
+    parsed = parse_due_date(message.text or "", today)
+    if parsed is None:
+        await message.answer(
+            "❌ Не удалось распознать дату или она уже в прошлом.\n"
+            "Введите дату в формате <code>ДД.ММ</code> (например, <code>05.01</code>) "
+            "или <code>ДД.ММ.ГГГГ</code>:",
+            parse_mode="HTML",
+            reply_markup=cancel_inline_keyboard(),
+        )
+        return
+
+    await state.update_data(recall_new_date=parsed.isoformat())
+    await state.set_state(RecallResponseStates.waiting_comment)
+    await message.answer(
+        f"💬 <b>Комментарий для владельца</b>\n\n"
+        f"Новая дата возврата: <b>{format_date_full(parsed)}</b>\n\n"
+        f"Напишите комментарий (например, во сколько и где удобно передать игру) "
+        f"или нажмите «Пропустить»:",
+        parse_mode="HTML",
+        reply_markup=recall_comment_keyboard(),
+    )
+
+
+@router.message(RecallResponseStates.waiting_date, ~F.text.in_(MAIN_MENU_BUTTONS))
+async def process_recall_date_invalid(message: Message) -> None:
+    await message.answer(
+        "Пожалуйста, введите ближайшую дату текстом в формате <code>ДД.ММ</code> или <code>ДД.ММ.ГГГГ</code>:",
+        parse_mode="HTML",
+        reply_markup=cancel_inline_keyboard(),
+    )
+
+
+async def _finalize_recall_response(
+    bot: Bot,
+    user_id: int,
+    full_name: str,
+    username: str | None,
+    state: FSMContext,
+    db: Storage,
+    config: Config,
+    comment: str | None,
+    reply_target: Message,
+) -> None:
+    data = await state.get_data()
+    loan_id = int(data["recall_loan_id"])
+    new_due = date.fromisoformat(data["recall_new_date"])
+
+    updated = await db.update_loan_due_date(loan_id, user_id=user_id, new_due_date=new_due)
+    await state.clear()
+
+    if updated is None:
+        await reply_target.answer(
+            "Эта игра уже отмечена как возвращённая.",
+            reply_markup=main_menu_keyboard(is_admin=config.is_admin(user_id)),
+        )
+        return
+
+    due_str = format_date_full(updated.due_date)
+    comment_line = f"\n💬 Комментарий: {html.escape(comment)}" if comment else ""
+    user_label = format_user_html(full_name, username)
+
+    await notify_admins(
+        bot,
+        config,
+        f"⚡ <b>Ответ на запрос досрочного возврата</b>\n\n"
+        f"👤 {user_label}\n"
+        f"🎲 Игра: <b>{html.escape(updated.game_name)}</b>\n"
+        f"📅 Обещанная ближайшая дата возврата: <b>{due_str}</b>"
+        f"{comment_line}",
+    )
+
+    await reply_target.answer(
+        f"✅ <b>Спасибо! Информация передана владельцу.</b>\n\n"
+        f"🎲 Игра: <b>{html.escape(updated.game_name)}</b>\n"
+        f"📅 Новая дата возврата: <b>{due_str}</b>"
+        f"{comment_line}",
+        parse_mode="HTML",
+        reply_markup=main_menu_keyboard(is_admin=config.is_admin(user_id)),
+    )
+
+
+@router.callback_query(RecallResponseStates.waiting_comment, F.data == "recall:skip_comment")
+async def cb_recall_skip_comment(
+    callback: CallbackQuery,
+    state: FSMContext,
+    db: Storage,
+    config: Config,
+    bot: Bot,
+) -> None:
+    await callback.answer()
+    if callback.message:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await _finalize_recall_response(
+            bot=bot,
+            user_id=callback.from_user.id,
+            full_name=callback.from_user.full_name,
+            username=callback.from_user.username,
+            state=state,
+            db=db,
+            config=config,
+            comment=None,
+            reply_target=callback.message,
+        )
+
+
+@router.message(RecallResponseStates.waiting_comment, F.text, ~F.text.in_(MAIN_MENU_BUTTONS))
+async def process_recall_comment(
+    message: Message,
+    state: FSMContext,
+    db: Storage,
+    config: Config,
+    bot: Bot,
+) -> None:
+    user = message.from_user
+    if user is None:
+        return
+    comment = (message.text or "").strip() or None
+    await _finalize_recall_response(
+        bot=bot,
+        user_id=user.id,
+        full_name=user.full_name,
+        username=user.username,
+        state=state,
+        db=db,
+        config=config,
+        comment=comment,
+        reply_target=message,
+    )
+
+
+@router.message(RecallResponseStates.waiting_comment, ~F.text.in_(MAIN_MENU_BUTTONS))
+async def process_recall_comment_invalid(message: Message) -> None:
+    await message.answer(
+        "Напишите текстовый комментарий или нажмите «Пропустить»:",
+        reply_markup=recall_comment_keyboard(),
     )

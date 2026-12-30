@@ -128,6 +128,12 @@ class Storage(Protocol):
         user_id: int,
         days: int = 7,
     ) -> list[LoanRecord]: ...
+    async def update_loan_due_date(
+        self,
+        loan_id: int,
+        user_id: int,
+        new_due_date: date,
+    ) -> LoanRecord | None: ...
     async def get_loans_needing_reminders(
         self,
         today: date,
@@ -761,6 +767,39 @@ class RedisGameStorage:
                 except WatchError:
                     continue
 
+    async def update_loan_due_date(
+        self,
+        loan_id: int,
+        user_id: int,
+        new_due_date: date,
+    ) -> LoanRecord | None:
+        """Set a specific new due_date for an active loan owned by user_id."""
+        loans_key = self.k("loans")
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(loans_key)
+                    raw = await pipe.hget(loans_key, str(loan_id))
+                    if not raw:
+                        await pipe.unwatch()
+                        return None
+                    data = json.loads(raw)
+                    if int(data["user_id"]) != user_id or data.get("returned_at") is not None:
+                        await pipe.unwatch()
+                        return None
+
+                    data["due_date"] = new_due_date.isoformat()
+                    data["last_reminded_at"] = None
+                    data["last_reminder_type"] = None
+                    record = _dict_to_loan(data)
+
+                    pipe.multi()
+                    pipe.hset(loans_key, str(loan_id), json.dumps(data, ensure_ascii=False))
+                    await pipe.execute()
+                    return record
+                except WatchError:
+                    continue
+
     async def get_loans_needing_reminders(
         self,
         today: date,
@@ -1038,6 +1077,22 @@ class LocalJsonStorage:
             updated.sort(key=lambda l: (_game_sort_key(l.game_name), l.id))
             return updated
 
+    async def update_loan_due_date(
+        self,
+        loan_id: int,
+        user_id: int,
+        new_due_date: date,
+    ) -> LoanRecord | None:
+        async with self._lock:
+            raw = self._data["loans"].get(str(loan_id))
+            if not raw or int(raw["user_id"]) != user_id or raw.get("returned_at") is not None:
+                return None
+            raw["due_date"] = new_due_date.isoformat()
+            raw["last_reminded_at"] = None
+            raw["last_reminder_type"] = None
+            self._save()
+            return _dict_to_loan(raw)
+
     async def force_return_loan(
         self,
         loan_id: int,
@@ -1094,6 +1149,22 @@ class LocalJsonStorage:
                 self._save()
             updated.sort(key=lambda l: (_game_sort_key(l.game_name), l.id))
             return updated
+
+    async def update_loan_due_date(
+        self,
+        loan_id: int,
+        user_id: int,
+        new_due_date: date,
+    ) -> LoanRecord | None:
+        async with self._lock:
+            raw = self._data["loans"].get(str(loan_id))
+            if not raw or int(raw["user_id"]) != user_id or raw.get("returned_at") is not None:
+                return None
+            raw["due_date"] = new_due_date.isoformat()
+            raw["last_reminded_at"] = None
+            raw["last_reminder_type"] = None
+            self._save()
+            return _dict_to_loan(raw)
 
     async def get_loans_needing_reminders(
         self,

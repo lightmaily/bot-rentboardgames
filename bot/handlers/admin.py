@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import html
+import logging
 from datetime import datetime
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
@@ -21,6 +22,7 @@ from bot.keyboards import (
     admin_menu_keyboard,
     cancel_inline_keyboard,
     main_menu_keyboard,
+    recall_borrower_keyboard,
 )
 from bot.states import AdminStates
 from bot.utils import (
@@ -29,6 +31,7 @@ from bot.utils import (
     format_user_html,
 )
 
+logger = logging.getLogger(__name__)
 router = Router(name="admin")
 
 
@@ -207,10 +210,58 @@ async def cb_admin_force_pick(
     borrower = format_user_html(loan.user_name, loan.username)
     if callback.message:
         await callback.message.edit_text(
-            f"🔄 Вернуть игру <b>{html.escape(loan.game_name)}</b> "
-            f"(у {borrower}) в статус «Свободна»?",
+            f"🔄 <b>Принудительный возврат: {html.escape(loan.game_name)}</b>\n"
+            f"👤 У кого: {borrower}\n"
+            f"📅 Текущий срок: {format_date_full(loan.due_date)}\n\n"
+            f"Выберите действие:",
             parse_mode="HTML",
             reply_markup=admin_force_return_confirm_keyboard(loan_id),
+        )
+
+
+@router.callback_query(F.data.startswith("admin:recall_confirm:"))
+async def cb_admin_recall_confirm(
+    callback: CallbackQuery,
+    db: Storage,
+    config: Config,
+    bot: Bot,
+) -> None:
+    if not await _ensure_admin_callback(callback, config):
+        return
+    loan_id = int(callback.data.split(":")[2])
+    loans = await db.get_all_active_loans()
+    loan = next((x for x in loans if x.id == loan_id), None)
+    if loan is None:
+        await callback.answer("Эта выдача уже закрыта.", show_alert=True)
+        return
+
+    borrower = format_user_html(loan.user_name, loan.username)
+    try:
+        await bot.send_message(
+            chat_id=loan.user_id,
+            text=(
+                f"⚠️ <b>Владелец запросил принудительный (досрочный) возврат игры</b>\n\n"
+                f"🎲 Игра: <b>{html.escape(loan.game_name)}</b>\n"
+                f"📅 Текущий срок возврата: {format_date_full(loan.due_date)}\n\n"
+                f"Нажмите «⚡ Верну как можно скорее», чтобы указать ближайшую дату возврата "
+                f"и оставить комментарий, или верните игру прямо сейчас:"
+            ),
+            parse_mode="HTML",
+            reply_markup=recall_borrower_keyboard(loan.id),
+        )
+    except Exception:
+        logger.exception("Failed to send forced recall notice to user_id=%s", loan.user_id)
+        await callback.answer("Не удалось отправить сообщение пользователю.", show_alert=True)
+        return
+
+    await callback.answer("Уведомление отправлено!")
+    if callback.message:
+        await callback.message.edit_text(
+            f"📣 Уведомление о принудительном возврате игры "
+            f"<b>{html.escape(loan.game_name)}</b> отправлено пользователю {borrower}.\n"
+            f"Как только он(а) укажет ближайшую дату и комментарий, вам придёт уведомление.",
+            parse_mode="HTML",
+            reply_markup=admin_menu_keyboard(),
         )
 
 

@@ -18,5 +18,10 @@ class ReturnGameStates(StatesGroup):
     waiting_comment = State()
 
 
+class RecallResponseStates(StatesGroup):
+    waiting_date = State()
+    waiting_comment = State()
+
+
 class AdminStates(StatesGroup):
     waiting_new_game_name = State()

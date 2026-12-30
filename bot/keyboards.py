@@ -74,14 +74,14 @@ def due_date_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="3 дня", callback_data="take:due:3"),
-                InlineKeyboardButton(text="Неделя", callback_data="take:due:7"),
-                InlineKeyboardButton(text="2 недели", callback_data="take:due:14"),
+                InlineKeyboardButton(text="Через 3 дня", callback_data="take:due:3"),
+                InlineKeyboardButton(text="Через неделю", callback_data="take:due:7"),
             ],
             [
-                InlineKeyboardButton(text="Месяц", callback_data="take:due:30"),
-                InlineKeyboardButton(text="❌ Отмена", callback_data="flow:cancel"),
+                InlineKeyboardButton(text="Через 2 недели", callback_data="take:due:14"),
+                InlineKeyboardButton(text="Через месяц", callback_data="take:due:30"),
             ],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="flow:cancel")],
         ]
     )
 
@@ -89,10 +89,8 @@ def due_date_keyboard() -> InlineKeyboardMarkup:
 def take_comment_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(text="⏭ Пропустить", callback_data="take:skip_comment"),
-                InlineKeyboardButton(text="❌ Отмена", callback_data="flow:cancel"),
-            ]
+            [InlineKeyboardButton(text="⏭ Пропустить", callback_data="take:skip_comment")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="flow:cancel")],
         ]
     )
 
@@ -124,11 +122,11 @@ def return_comment_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="👍 Без комментария",
+                    text="👍 Всё ок, без комментария",
                     callback_data="return:skip_comment",
-                ),
-                InlineKeyboardButton(text="❌ Отмена", callback_data="flow:cancel"),
-            ]
+                )
+            ],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="flow:cancel")],
         ]
     )
 
@@ -140,10 +138,31 @@ def reminder_keyboard(loan_ids: list[int]) -> InlineKeyboardMarkup:
         ext_cb = "rem:ext:all"
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text="📦 Вернуть сейчас", callback_data="rem:return")],
+            [InlineKeyboardButton(text="⏳ Продлить на неделю", callback_data=ext_cb)],
+        ]
+    )
+
+
+def recall_borrower_keyboard(loan_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
             [
-                InlineKeyboardButton(text="📦 Вернуть сейчас", callback_data="rem:return"),
-                InlineKeyboardButton(text="⏳ +7 дней", callback_data=ext_cb),
-            ]
+                InlineKeyboardButton(
+                    text="⚡ Верну как можно скорее",
+                    callback_data=f"recall:soon:{loan_id}",
+                )
+            ],
+            [InlineKeyboardButton(text="📦 Вернуть сейчас", callback_data="rem:return")],
+        ]
+    )
+
+
+def recall_comment_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⏭ Пропустить", callback_data="recall:skip_comment")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="flow:cancel")],
         ]
     )
 
@@ -151,17 +170,20 @@ def reminder_keyboard(loan_ids: list[int]) -> InlineKeyboardMarkup:
 def admin_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text="📊 Активные выдачи", callback_data="admin:active")],
             [
-                InlineKeyboardButton(text="📊 Активные", callback_data="admin:active"),
-                InlineKeyboardButton(text="🔄 Вернуть", callback_data="admin:force_return"),
+                InlineKeyboardButton(
+                    text="🔄 Принудительный возврат",
+                    callback_data="admin:force_return",
+                )
             ],
             [
-                InlineKeyboardButton(text="➕ Добавить", callback_data="admin:add_game"),
-                InlineKeyboardButton(text="🗑 Удалить", callback_data="admin:delete_game"),
+                InlineKeyboardButton(text="➕ Добавить игру", callback_data="admin:add_game"),
+                InlineKeyboardButton(text="🗑 Удалить игру", callback_data="admin:delete_game"),
             ],
             [
                 InlineKeyboardButton(text="📜 История", callback_data="admin:history"),
-                InlineKeyboardButton(text="🧹 Очистить", callback_data="admin:clear_history"),
+                InlineKeyboardButton(text="🧹 Очистить историю", callback_data="admin:clear_history"),
             ],
         ]
     )
@@ -172,11 +194,11 @@ def admin_clear_history_confirm_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="✅ Очистить",
+                    text="✅ Да, очистить историю",
                     callback_data="admin:clear_history_confirm",
-                ),
-                InlineKeyboardButton(text="⬅️ Отмена", callback_data="admin:menu"),
-            ]
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ Отмена", callback_data="admin:menu")],
         ]
     )
 
@@ -191,7 +213,7 @@ def admin_force_return_keyboard(loans: list[LoanRecord]) -> InlineKeyboardMarkup
                 callback_data=f"admin:force_pick:{loan.id}",
             )
         )
-    builder.row(InlineKeyboardButton(text="⬅️ Назад", callback_data="admin:menu"))
+    builder.row(InlineKeyboardButton(text="⬅️ Назад в админку", callback_data="admin:menu"))
     return builder.as_markup()
 
 
@@ -200,11 +222,17 @@ def admin_force_return_confirm_keyboard(loan_id: int) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="✅ Вернуть",
+                    text="📣 Запросить досрочный возврат",
+                    callback_data=f"admin:recall_confirm:{loan_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✅ Уже у меня (закрыть выдачу)",
                     callback_data=f"admin:force_confirm:{loan_id}",
-                ),
-                InlineKeyboardButton(text="⬅️ Отмена", callback_data="admin:force_return"),
-            ]
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ Отмена", callback_data="admin:force_return")],
         ]
     )
 
@@ -218,7 +246,7 @@ def admin_delete_game_keyboard(games: list[GameWithStatus]) -> InlineKeyboardMar
             callback_data=f"admin:del_pick:{game.id}",
         )
     builder.adjust(2)
-    builder.row(InlineKeyboardButton(text="⬅️ Назад", callback_data="admin:menu"))
+    builder.row(InlineKeyboardButton(text="⬅️ Назад в админку", callback_data="admin:menu"))
     return builder.as_markup()
 
 
@@ -227,10 +255,10 @@ def admin_delete_confirm_keyboard(game_id: int) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="🗑 Скрыть",
+                    text="🗑 Да, скрыть игру",
                     callback_data=f"admin:del_confirm:{game_id}",
-                ),
-                InlineKeyboardButton(text="⬅️ Отмена", callback_data="admin:delete_game"),
-            ]
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ Отмена", callback_data="admin:delete_game")],
         ]
     )

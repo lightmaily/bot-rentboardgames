@@ -178,6 +178,29 @@ async def test_clear_history_keeps_active_loans_and_botrem(
     assert await redis_client.get("botrem:keep") == "ok"
 
 
+async def test_update_loan_due_date_for_forced_recall(db: RedisGameStorage) -> None:
+    games = await db.list_active_games_with_status()
+    loans = await db.create_loans(
+        game_ids=[games[0].id],
+        user_id=808,
+        user_name="Саша",
+        username="sasha",
+        due_date=date(2026, 10, 20),
+        take_photo_file_id="photo_r",
+    )
+    await db.mark_loans_reminded([loans[0].id], date(2026, 10, 19), "upcoming")
+
+    # Wrong user cannot update someone else's loan
+    assert await db.update_loan_due_date(loans[0].id, user_id=999, new_due_date=date(2026, 10, 5)) is None
+
+    # Borrower updates to an earlier date after forced recall
+    updated = await db.update_loan_due_date(loans[0].id, user_id=808, new_due_date=date(2026, 10, 5))
+    assert updated is not None
+    assert updated.due_date == date(2026, 10, 5)
+    assert updated.last_reminded_at is None
+    assert updated.last_reminder_type is None
+
+
 async def test_take_and_partial_return_flow(db: RedisGameStorage) -> None:
     games = await db.list_active_games_with_status()
     g1, g2 = games[0], games[1]
