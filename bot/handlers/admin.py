@@ -13,6 +13,7 @@ from bot.storage import Storage
 from bot.keyboards import (
     BTN_ADMIN,
     MAIN_MENU_BUTTONS,
+    admin_clear_history_confirm_keyboard,
     admin_delete_confirm_keyboard,
     admin_delete_game_keyboard,
     admin_force_return_confirm_keyboard,
@@ -112,6 +113,48 @@ async def cb_admin_active_loans(
     if callback.message:
         await callback.message.edit_text(
             text,
+            parse_mode="HTML",
+            reply_markup=admin_menu_keyboard(),
+        )
+
+
+@router.callback_query(F.data == "admin:clear_history")
+async def cb_admin_clear_history_prompt(
+    callback: CallbackQuery,
+    config: Config,
+) -> None:
+    if not await _ensure_admin_callback(callback, config):
+        return
+    await callback.answer()
+    if callback.message:
+        await callback.message.edit_text(
+            "🧹 <b>Очистить историю?</b>\n\n"
+            "Будут удалены все завершённые (возвращённые) записи выдач.\n"
+            "Активные выдачи (игры, которые сейчас на руках) затронуты не будут.",
+            parse_mode="HTML",
+            reply_markup=admin_clear_history_confirm_keyboard(),
+        )
+
+
+@router.callback_query(F.data == "admin:clear_history_confirm")
+async def cb_admin_clear_history_confirm(
+    callback: CallbackQuery,
+    db: Storage,
+    config: Config,
+) -> None:
+    if not await _ensure_admin_callback(callback, config):
+        return
+    deleted_count = await db.clear_history()
+    if deleted_count > 0:
+        await callback.answer(f"Удалено записей: {deleted_count}")
+        msg = f"✅ История очищена (удалено завершённых записей: <b>{deleted_count}</b>)."
+    else:
+        await callback.answer("Завершённых записей нет")
+        msg = "🧹 Завершённых записей в истории нет (активные выдачи сохранены)."
+
+    if callback.message:
+        await callback.message.edit_text(
+            msg,
             parse_mode="HTML",
             reply_markup=admin_menu_keyboard(),
         )
@@ -368,6 +411,48 @@ async def cb_admin_history(
     if callback.message:
         await callback.message.edit_text(
             text,
+            parse_mode="HTML",
+            reply_markup=admin_menu_keyboard(),
+        )
+
+
+@router.callback_query(F.data == "admin:clear_history")
+async def cb_admin_clear_history_prompt(
+    callback: CallbackQuery,
+    config: Config,
+) -> None:
+    if not await _ensure_admin_callback(callback, config):
+        return
+    await callback.answer()
+    if callback.message:
+        await callback.message.edit_text(
+            "🧹 <b>Очистить историю?</b>\n\n"
+            "Будут удалены все завершённые (возвращённые) записи выдач.\n"
+            "Активные выдачи (игры, которые сейчас на руках) затронуты не будут.",
+            parse_mode="HTML",
+            reply_markup=admin_clear_history_confirm_keyboard(),
+        )
+
+
+@router.callback_query(F.data == "admin:clear_history_confirm")
+async def cb_admin_clear_history_confirm(
+    callback: CallbackQuery,
+    db: Storage,
+    config: Config,
+) -> None:
+    if not await _ensure_admin_callback(callback, config):
+        return
+    deleted_count = await db.clear_history()
+    if deleted_count > 0:
+        await callback.answer(f"Удалено записей: {deleted_count}")
+        msg = f"✅ История очищена (удалено завершённых записей: <b>{deleted_count}</b>)."
+    else:
+        await callback.answer("Завершённых записей нет")
+        msg = "🧹 Завершённых записей в истории нет (активные выдачи сохранены)."
+
+    if callback.message:
+        await callback.message.edit_text(
+            msg,
             parse_mode="HTML",
             reply_markup=admin_menu_keyboard(),
         )

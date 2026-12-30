@@ -121,6 +121,7 @@ class Storage(Protocol):
         now: datetime | None = None,
     ) -> LoanRecord | None: ...
     async def get_history(self, limit: int = 10) -> list[LoanRecord]: ...
+    async def clear_history(self) -> int: ...
     async def extend_loans_due_date(
         self,
         loan_ids: list[int],
@@ -137,6 +138,11 @@ class Storage(Protocol):
         reminded_date: date,
         reminder_type: str,
     ) -> None: ...
+
+
+def _game_sort_key(name: str) -> str:
+    """Case-insensitive alphabetical sort key with Russian 'ё' normalized to 'е'."""
+    return name.casefold().replace("ё", "е")
 
 
 def _parse_date(value: str | None) -> date | None:
@@ -363,11 +369,13 @@ class RedisGameStorage:
     async def list_active_games_with_status(self) -> list[GameWithStatus]:
         games = await self._load_all_games_dict()
         active_loans = await self._load_active_loans_by_game()
-        return [
+        result = [
             _game_with_status(g, active_loans.get(gid))
-            for gid, g in sorted(games.items(), key=lambda item: item[0])
+            for gid, g in games.items()
             if g.get("is_active", True)
         ]
+        result.sort(key=lambda g: (_game_sort_key(g.name), g.id))
+        return result
 
     async def get_game_with_status(self, game_id: int) -> GameWithStatus | None:
         raw_game = await self.redis.hget(self.k("games"), str(game_id))
@@ -554,6 +562,7 @@ class RedisGameStorage:
                     pipe.hset(active_key, mapping=active_mapping)
                     pipe.zadd(history_key, history_mapping)
                     await pipe.execute()
+                    created_loans.sort(key=lambda l: (_game_sort_key(l.game_name), l.id))
                     return created_loans
                 except WatchError:
                     continue
@@ -561,7 +570,7 @@ class RedisGameStorage:
     async def get_all_active_loans(self) -> list[LoanRecord]:
         active_by_game = await self._load_active_loans_by_game()
         loans = list(active_by_game.values())
-        loans.sort(key=lambda l: (l.due_date, l.id))
+        loans.sort(key=lambda l: (_game_sort_key(l.game_name), l.id))
         return loans
 
     async def get_user_active_loans(self, user_id: int) -> list[LoanRecord]:
@@ -618,7 +627,7 @@ class RedisGameStorage:
                         await pipe.unwatch()
                         return []
 
-                    updated_loans.sort(key=lambda l: l.id)
+                    updated_loans.sort(key=lambda l: (_game_sort_key(l.game_name), l.id))
                     pipe.multi()
                     pipe.hset(loans_key, mapping=loans_mapping)
                     pipe.hdel(active_key, *game_ids_to_free)
@@ -677,6 +686,33 @@ class RedisGameStorage:
         raw_loans = await self.redis.hmget(self.k("loans"), loan_ids)
         return [_dict_to_loan(json.loads(raw)) for raw in raw_loans if raw]
 
+    async def clear_history(self) -> int:
+        """Delete completed (returned) loan records from history without touching active loans."""
+        loans_key = self.k("loans")
+        history_key = self.k("loans", "history")
+
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(loans_key, history_key)
+                    raw_all = await pipe.hgetall(loans_key)
+                    completed_ids = [
+                        lid
+                        for lid, raw in raw_all.items()
+                        if json.loads(raw).get("returned_at") is not None
+                    ]
+                    if not completed_ids:
+                        await pipe.unwatch()
+                        return 0
+
+                    pipe.multi()
+                    pipe.hdel(loans_key, *completed_ids)
+                    pipe.zrem(history_key, *completed_ids)
+                    await pipe.execute()
+                    return len(completed_ids)
+                except WatchError:
+                    continue
+
     # --- Reminders & extensions ---
 
     async def extend_loans_due_date(
@@ -717,7 +753,7 @@ class RedisGameStorage:
                         await pipe.unwatch()
                         return []
 
-                    updated_loans.sort(key=lambda l: l.id)
+                    updated_loans.sort(key=lambda l: (_game_sort_key(l.game_name), l.id))
                     pipe.multi()
                     pipe.hset(loans_key, mapping=loans_mapping)
                     await pipe.execute()
@@ -853,12 +889,13 @@ class LocalJsonStorage:
 
     async def list_active_games_with_status(self) -> list[GameWithStatus]:
         async with self._lock:
-            items = sorted(self._data["games"].items(), key=lambda kv: int(kv[0]))
-            return [
+            result = [
                 _game_with_status(g, self._active_loan_for_game(int(gid)))
-                for gid, g in items
+                for gid, g in self._data["games"].items()
                 if g.get("is_active", True)
             ]
+            result.sort(key=lambda g: (_game_sort_key(g.name), g.id))
+            return result
 
     async def get_game_with_status(self, game_id: int) -> GameWithStatus | None:
         async with self._lock:
@@ -959,6 +996,7 @@ class LocalJsonStorage:
                 created.append(record)
 
             self._save()
+            created.sort(key=lambda l: (_game_sort_key(l.game_name), l.id))
             return created
 
     async def get_all_active_loans(self) -> list[LoanRecord]:
@@ -968,7 +1006,7 @@ class LocalJsonStorage:
                 for gid in list(self._data["active_by_game"])
                 if (loan := self._active_loan_for_game(int(gid))) is not None
             ]
-            loans.sort(key=lambda l: (l.due_date, l.id))
+            loans.sort(key=lambda l: (_game_sort_key(l.game_name), l.id))
             return loans
 
     async def get_user_active_loans(self, user_id: int) -> list[LoanRecord]:
@@ -997,7 +1035,7 @@ class LocalJsonStorage:
                 updated.append(_dict_to_loan(raw))
             if updated:
                 self._save()
-            updated.sort(key=lambda l: l.id)
+            updated.sort(key=lambda l: (_game_sort_key(l.game_name), l.id))
             return updated
 
     async def force_return_loan(
@@ -1022,6 +1060,19 @@ class LocalJsonStorage:
             loans.sort(key=lambda l: (l.returned_at or l.taken_at, l.id), reverse=True)
             return loans[:limit]
 
+    async def clear_history(self) -> int:
+        async with self._lock:
+            completed_ids = [
+                lid
+                for lid, raw in self._data["loans"].items()
+                if raw.get("returned_at") is not None
+            ]
+            for lid in completed_ids:
+                self._data["loans"].pop(lid, None)
+            if completed_ids:
+                self._save()
+            return len(completed_ids)
+
     async def extend_loans_due_date(
         self,
         loan_ids: list[int],
@@ -1041,7 +1092,7 @@ class LocalJsonStorage:
                 updated.append(_dict_to_loan(raw))
             if updated:
                 self._save()
-            updated.sort(key=lambda l: l.id)
+            updated.sort(key=lambda l: (_game_sort_key(l.game_name), l.id))
             return updated
 
     async def get_loans_needing_reminders(

@@ -157,7 +157,24 @@ def admin_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="➕ Добавить игру", callback_data="admin:add_game"),
                 InlineKeyboardButton(text="🗑 Удалить игру", callback_data="admin:delete_game"),
             ],
-            [InlineKeyboardButton(text="📜 История", callback_data="admin:history")],
+            [
+                InlineKeyboardButton(text="📜 История", callback_data="admin:history"),
+                InlineKeyboardButton(text="🧹 Очистить историю", callback_data="admin:clear_history"),
+            ],
+        ]
+    )
+
+
+def admin_clear_history_confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Да, очистить историю",
+                    callback_data="admin:clear_history_confirm",
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ Отмена", callback_data="admin:menu")],
         ]
     )
 

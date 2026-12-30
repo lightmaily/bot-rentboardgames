@@ -105,7 +105,8 @@ async def test_shared_redis_isolation_does_not_touch_botrem(
 
 async def test_init_seeds_initial_games_once(db: RedisGameStorage) -> None:
     games = await db.list_active_games_with_status()
-    assert [g.name for g in games] == list(INITIAL_GAMES)
+    expected_sorted = sorted(INITIAL_GAMES, key=lambda n: n.casefold().replace("ё", "е"))
+    assert [g.name for g in games] == expected_sorted
     assert len(games) == 10
     assert all(not g.is_taken for g in games)
 
@@ -113,6 +114,68 @@ async def test_init_seeds_initial_games_once(db: RedisGameStorage) -> None:
     await db.init()
     games_again = await db.list_active_games_with_status()
     assert len(games_again) == 10
+
+
+async def test_games_and_loans_are_always_sorted_alphabetically(db: RedisGameStorage) -> None:
+    await db.add_game("Алиас")
+    await db.add_game("Ярость Дракулы")
+    games = await db.list_active_games_with_status()
+    names = [g.name for g in games]
+    assert names == sorted(names, key=lambda n: n.casefold().replace("ё", "е"))
+
+    # Borrow in reverse alphabetical order and verify active loans stay sorted by game name
+    by_name = {g.name: g.id for g in games}
+    loans = await db.create_loans(
+        game_ids=[by_name["Ярость Дракулы"], by_name["Алиас"], by_name["Манчкин"]],
+        user_id=404,
+        user_name="Сорт",
+        username="sort",
+        due_date=date(2026, 9, 1),
+        take_photo_file_id="photo_s",
+    )
+    assert [l.game_name for l in loans] == ["Алиас", "Манчкин", "Ярость Дракулы"]
+
+    user_loans = await db.get_user_active_loans(404)
+    assert [l.game_name for l in user_loans] == ["Алиас", "Манчкин", "Ярость Дракулы"]
+
+
+async def test_clear_history_keeps_active_loans_and_botrem(
+    redis_client: fakeredis.aioredis.FakeRedis,
+) -> None:
+    await redis_client.set("botrem:keep", "ok")
+    db = RedisGameStorage(redis_client, timezone=TZ, prefix=TEST_PREFIX)
+    await db.init()
+    games = await db.list_active_games_with_status()
+
+    loans = await db.create_loans(
+        game_ids=[games[0].id, games[1].id],
+        user_id=101,
+        user_name="Иван",
+        username="ivan",
+        due_date=date(2026, 9, 10),
+        take_photo_file_id="photo_1",
+    )
+    # Return first game, keep second game active
+    await db.return_loans(
+        loan_ids=[loans[0].id],
+        user_id=101,
+        return_photo_file_id="photo_ret",
+    )
+
+    deleted = await db.clear_history()
+    assert deleted == 1
+
+    # Active loan is still intact and present in history/active list
+    active = await db.get_all_active_loans()
+    assert len(active) == 1
+    assert active[0].id == loans[1].id
+
+    history = await db.get_history(limit=10)
+    assert [h.id for h in history] == [loans[1].id]
+
+    # Second clear removes 0 because only active loan remains
+    assert await db.clear_history() == 0
+    assert await redis_client.get("botrem:keep") == "ok"
 
 
 async def test_take_and_partial_return_flow(db: RedisGameStorage) -> None:
