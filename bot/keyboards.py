@@ -14,13 +14,14 @@ from bot.utils import format_date_short
 BTN_TAKE = "🎲 Взять игру"
 BTN_RETURN = "📦 Вернуть игру"
 BTN_LIST = "📋 Список игр"
+BTN_MY_GAMES = "🎒 Мои игры"
 BTN_ADMIN = "⚙️ Админка"
 
-MAIN_MENU_BUTTONS = frozenset({BTN_TAKE, BTN_RETURN, BTN_LIST, BTN_ADMIN})
+MAIN_MENU_BUTTONS = frozenset({BTN_TAKE, BTN_RETURN, BTN_LIST, BTN_MY_GAMES, BTN_ADMIN})
 
 
 def main_menu_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
-    second_row = [KeyboardButton(text=BTN_LIST)]
+    second_row = [KeyboardButton(text=BTN_LIST), KeyboardButton(text=BTN_MY_GAMES)]
     if is_admin:
         second_row.append(KeyboardButton(text=BTN_ADMIN))
     rows = [
@@ -167,6 +168,73 @@ def recall_comment_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def games_list_actions_keyboard(has_taken_games: bool) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text="📖 Описания игр", callback_data="games:descriptions")]]
+    if has_taken_games:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🔔 Уведомить, когда освободится",
+                    callback_data="wait:menu",
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def waitlist_pick_keyboard(taken_games: list[GameWithStatus]) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    for game in taken_games:
+        builder.button(text=f"🔔 {game.name}", callback_data=f"wait:sub:{game.id}")
+    builder.adjust(2)
+    return builder.as_markup()
+
+
+def waitlist_single_keyboard(game_id: int, game_name: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"🔔 Сообщить, когда «{game_name}» освободится",
+                    callback_data=f"wait:sub:{game_id}",
+                )
+            ]
+        ]
+    )
+
+
+def my_games_keyboard(loan_ids: list[int]) -> InlineKeyboardMarkup:
+    ids_payload = ",".join(str(lid) for lid in loan_ids)
+    ext_cb = f"rem:ext:{ids_payload}"
+    if len(ext_cb.encode("utf-8")) > 64:
+        ext_cb = "rem:ext:all"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📦 Вернуть сейчас", callback_data="rem:return")],
+            [InlineKeyboardButton(text="⏳ Продлить на неделю", callback_data=ext_cb)],
+        ]
+    )
+
+
+def admin_ext_decision_keyboard(request_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Одобрить (+7 дней)",
+                    callback_data=f"admin:ext_approve:{request_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Отклонить",
+                    callback_data=f"admin:ext_reject:{request_id}",
+                )
+            ],
+        ]
+    )
+
+
 def admin_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -182,9 +250,45 @@ def admin_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🗑 Удалить игру", callback_data="admin:delete_game"),
             ],
             [
+                InlineKeyboardButton(
+                    text="📝 Описание / комплект",
+                    callback_data="admin:edit_info",
+                ),
+                InlineKeyboardButton(text="📈 Статистика", callback_data="admin:stats"),
+            ],
+            [
                 InlineKeyboardButton(text="📜 История", callback_data="admin:history"),
                 InlineKeyboardButton(text="🧹 Очистить историю", callback_data="admin:clear_history"),
             ],
+        ]
+    )
+
+
+def admin_edit_info_games_keyboard(games: list[GameWithStatus]) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    for game in games:
+        builder.button(text=f"📝 {game.name}", callback_data=f"admin:info_pick:{game.id}")
+    builder.adjust(2)
+    builder.row(InlineKeyboardButton(text="⬅️ Назад в админку", callback_data="admin:menu"))
+    return builder.as_markup()
+
+
+def admin_edit_info_field_keyboard(game_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📖 Изменить описание",
+                    callback_data=f"admin:info_desc:{game_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🧩 Изменить памятку комплектности",
+                    callback_data=f"admin:info_check:{game_id}",
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ Назад к играм", callback_data="admin:edit_info")],
         ]
     )
 

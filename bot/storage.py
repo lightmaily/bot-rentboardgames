@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -29,12 +30,27 @@ INITIAL_GAMES: tuple[str, ...] = (
     "ONO99",
 )
 
+INITIAL_GAME_DESCRIPTIONS: dict[str, str] = {
+    "Нуар": "2–9 игроков · 15–30 мин · дедукция и скрытые роли",
+    "Бункер": "4–16 игроков · 30–60 мин · дискуссионная игра на выживание",
+    "Манчкин": "3–6 игроков · 60–90 мин · весёлая пародия на RPG",
+    "Crypto Boss": "2–6 игроков · 30–60 мин · экономическая стратегия",
+    "Шахматы": "2 игрока · 15–60 мин · классическая стратегия",
+    "UNO All Wild": "2–10 игроков · 15–20 мин · все карты дикие, быстрый хаос",
+    "UNO Teams": "4–8 игроков · 20–30 мин · командная версия UNO",
+    "UNO No Mercy": "2–6 игроков · 20–30 мин · жёсткая версия UNO с крупными штрафами",
+    "DOS": "2–4 игрока · 20–30 мин · продолжение UNO с двумя стопками сброса",
+    "ONO99": "2–6 игроков · 15–20 мин · карточная арифметика, не превысь 99",
+}
+
 
 @dataclass(frozen=True)
 class GameWithStatus:
     id: int
     name: str
     is_active: bool
+    description: str | None = None
+    return_checklist: str | None = None
     loan_id: int | None = None
     borrower_id: int | None = None
     borrower_name: str | None = None
@@ -45,6 +61,33 @@ class GameWithStatus:
     @property
     def is_taken(self) -> bool:
         return self.loan_id is not None
+
+
+@dataclass(frozen=True)
+class ExtensionRequest:
+    id: int
+    user_id: int
+    user_name: str
+    username: str | None
+    loan_ids: tuple[int, ...]
+    game_names: tuple[str, ...]
+    comment: str
+    days: int
+    status: str  # "pending" | "approved" | "rejected"
+    created_at: str
+
+
+@dataclass(frozen=True)
+class CollectionStats:
+    total_games: int
+    taken_games: int
+    free_games: int
+    total_loans: int
+    active_loans: int
+    completed_loans: int
+    top_games: tuple[tuple[str, int], ...]
+    top_borrowers: tuple[tuple[str, int], ...]
+    avg_days_held: float | None
 
 
 @dataclass(frozen=True)
@@ -94,6 +137,32 @@ class Storage(Protocol):
     async def get_game_with_status(self, game_id: int) -> GameWithStatus | None: ...
     async def add_game(self, name: str) -> tuple[int, bool]: ...
     async def archive_game(self, game_id: int) -> bool: ...
+    async def update_game_info(
+        self,
+        game_id: int,
+        *,
+        description: str | None = None,
+        return_checklist: str | None = None,
+        update_description: bool = False,
+        update_checklist: bool = False,
+    ) -> GameWithStatus | None: ...
+    async def subscribe_waitlist(self, game_id: int, user_id: int) -> bool: ...
+    async def pop_waitlist(self, game_id: int) -> list[int]: ...
+    async def create_extension_request(
+        self,
+        user_id: int,
+        user_name: str,
+        username: str | None,
+        loan_ids: list[int],
+        comment: str,
+        days: int = 7,
+    ) -> ExtensionRequest | None: ...
+    async def resolve_extension_request(
+        self,
+        request_id: int,
+        approve: bool,
+    ) -> tuple[ExtensionRequest | None, list[LoanRecord]]: ...
+    async def get_stats(self) -> CollectionStats: ...
     async def create_loans(
         self,
         game_ids: list[int],
@@ -207,12 +276,68 @@ def _game_with_status(
         id=int(game_data["id"]),
         name=str(game_data["name"]),
         is_active=bool(game_data["is_active"]),
+        description=game_data.get("description") or None,
+        return_checklist=game_data.get("return_checklist") or None,
         loan_id=active_loan.id if active_loan else None,
         borrower_id=active_loan.user_id if active_loan else None,
         borrower_name=active_loan.user_name if active_loan else None,
         borrower_username=active_loan.username if active_loan else None,
         taken_at=active_loan.taken_at if active_loan else None,
         due_date=active_loan.due_date if active_loan else None,
+    )
+
+
+def _dict_to_ext_request(data: dict[str, Any]) -> ExtensionRequest:
+    return ExtensionRequest(
+        id=int(data["id"]),
+        user_id=int(data["user_id"]),
+        user_name=str(data["user_name"]),
+        username=data.get("username"),
+        loan_ids=tuple(int(x) for x in data["loan_ids"]),
+        game_names=tuple(str(x) for x in data["game_names"]),
+        comment=str(data["comment"]),
+        days=int(data.get("days", 7)),
+        status=str(data["status"]),
+        created_at=str(data["created_at"]),
+    )
+
+
+def _compute_stats(
+    active_games: list[GameWithStatus],
+    all_loans: list[LoanRecord],
+) -> CollectionStats:
+    taken_count = sum(1 for g in active_games if g.is_taken)
+    active_loans_count = sum(1 for l in all_loans if l.returned_at is None)
+    completed = [l for l in all_loans if l.returned_at is not None]
+
+    game_counts: Counter[str] = Counter(l.game_name for l in all_loans)
+    borrower_counts: Counter[str] = Counter(
+        f"{l.user_name} (@{l.username})" if l.username else l.user_name
+        for l in all_loans
+    )
+
+    durations: list[float] = []
+    for l in completed:
+        try:
+            taken_dt = datetime.fromisoformat(l.taken_at)
+            ret_dt = datetime.fromisoformat(l.returned_at or "")
+            diff_days = max(0.0, (ret_dt - taken_dt).total_seconds() / 86400.0)
+            durations.append(diff_days)
+        except ValueError:
+            continue
+
+    avg_days = round(sum(durations) / len(durations), 1) if durations else None
+
+    return CollectionStats(
+        total_games=len(active_games),
+        taken_games=taken_count,
+        free_games=len(active_games) - taken_count,
+        total_loans=len(all_loans),
+        active_loans=active_loans_count,
+        completed_loans=len(completed),
+        top_games=tuple(game_counts.most_common(5)),
+        top_borrowers=tuple(borrower_counts.most_common(5)),
+        avg_days_held=avg_days,
     )
 
 
@@ -310,6 +435,8 @@ class RedisGameStorage:
                                 "id": idx,
                                 "name": name,
                                 "is_active": True,
+                                "description": INITIAL_GAME_DESCRIPTIONS.get(name),
+                                "return_checklist": None,
                                 "created_at": now_iso,
                             },
                             ensure_ascii=False,
@@ -846,6 +973,177 @@ class RedisGameStorage:
                 except WatchError:
                     continue
 
+    # --- Game metadata, waitlist, extension requests & stats ---
+
+    async def update_game_info(
+        self,
+        game_id: int,
+        *,
+        description: str | None = None,
+        return_checklist: str | None = None,
+        update_description: bool = False,
+        update_checklist: bool = False,
+    ) -> GameWithStatus | None:
+        games_key = self.k("games")
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(games_key)
+                    raw = await pipe.hget(games_key, str(game_id))
+                    if not raw:
+                        await pipe.unwatch()
+                        return None
+                    game = json.loads(raw)
+                    if update_description:
+                        game["description"] = (description or "").strip() or None
+                    if update_checklist:
+                        game["return_checklist"] = (return_checklist or "").strip() or None
+                    pipe.multi()
+                    pipe.hset(games_key, str(game_id), json.dumps(game, ensure_ascii=False))
+                    await pipe.execute()
+                    break
+                except WatchError:
+                    continue
+        return await self.get_game_with_status(game_id)
+
+    async def subscribe_waitlist(self, game_id: int, user_id: int) -> bool:
+        wait_key = self.k("waitlist")
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(wait_key)
+                    raw = await pipe.hget(wait_key, str(game_id))
+                    subscribers: list[int] = json.loads(raw) if raw else []
+                    if user_id in subscribers:
+                        await pipe.unwatch()
+                        return False
+                    subscribers.append(user_id)
+                    pipe.multi()
+                    pipe.hset(wait_key, str(game_id), json.dumps(subscribers))
+                    await pipe.execute()
+                    return True
+                except WatchError:
+                    continue
+
+    async def pop_waitlist(self, game_id: int) -> list[int]:
+        wait_key = self.k("waitlist")
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(wait_key)
+                    raw = await pipe.hget(wait_key, str(game_id))
+                    if not raw:
+                        await pipe.unwatch()
+                        return []
+                    subscribers: list[int] = [int(x) for x in json.loads(raw)]
+                    pipe.multi()
+                    pipe.hdel(wait_key, str(game_id))
+                    await pipe.execute()
+                    return subscribers
+                except WatchError:
+                    continue
+
+    async def create_extension_request(
+        self,
+        user_id: int,
+        user_name: str,
+        username: str | None,
+        loan_ids: list[int],
+        comment: str,
+        days: int = 7,
+    ) -> ExtensionRequest | None:
+        unique_ids = list(dict.fromkeys(loan_ids))
+        if not unique_ids:
+            return None
+
+        loans_key = self.k("loans")
+        ext_key = self.k("ext_requests")
+        seq_key = self.k("seq", "ext")
+
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(loans_key, ext_key, seq_key)
+                    raw_loans = await pipe.hmget(loans_key, [str(lid) for lid in unique_ids])
+                    valid_loans: list[LoanRecord] = []
+                    for raw in raw_loans:
+                        if not raw:
+                            continue
+                        rec = _dict_to_loan(json.loads(raw))
+                        if rec.user_id == user_id and rec.returned_at is None:
+                            valid_loans.append(rec)
+
+                    if not valid_loans:
+                        await pipe.unwatch()
+                        return None
+
+                    valid_loans.sort(key=lambda l: (_game_sort_key(l.game_name), l.id))
+                    req_id = int(await pipe.get(seq_key) or 0) + 1
+                    payload = {
+                        "id": req_id,
+                        "user_id": user_id,
+                        "user_name": user_name,
+                        "username": username,
+                        "loan_ids": [l.id for l in valid_loans],
+                        "game_names": [l.game_name for l in valid_loans],
+                        "comment": comment.strip(),
+                        "days": days,
+                        "status": "pending",
+                        "created_at": self._now_iso(),
+                    }
+                    pipe.multi()
+                    pipe.set(seq_key, req_id)
+                    pipe.hset(ext_key, str(req_id), json.dumps(payload, ensure_ascii=False))
+                    await pipe.execute()
+                    return _dict_to_ext_request(payload)
+                except WatchError:
+                    continue
+
+    async def resolve_extension_request(
+        self,
+        request_id: int,
+        approve: bool,
+    ) -> tuple[ExtensionRequest | None, list[LoanRecord]]:
+        ext_key = self.k("ext_requests")
+        resolved_req: ExtensionRequest | None = None
+
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(ext_key)
+                    raw = await pipe.hget(ext_key, str(request_id))
+                    if not raw:
+                        await pipe.unwatch()
+                        return None, []
+                    data = json.loads(raw)
+                    if data.get("status") != "pending":
+                        await pipe.unwatch()
+                        return None, []
+                    data["status"] = "approved" if approve else "rejected"
+                    resolved_req = _dict_to_ext_request(data)
+                    pipe.multi()
+                    pipe.hset(ext_key, str(request_id), json.dumps(data, ensure_ascii=False))
+                    await pipe.execute()
+                    break
+                except WatchError:
+                    continue
+
+        if not approve or resolved_req is None:
+            return resolved_req, []
+
+        extended = await self.extend_loans_due_date(
+            list(resolved_req.loan_ids),
+            user_id=resolved_req.user_id,
+            days=resolved_req.days,
+        )
+        return resolved_req, extended
+
+    async def get_stats(self) -> CollectionStats:
+        active_games = await self.list_active_games_with_status()
+        raw_loans = await self.redis.hgetall(self.k("loans"))
+        all_loans = [_dict_to_loan(json.loads(v)) for v in raw_loans.values()]
+        return _compute_stats(active_games, all_loans)
+
 
 class LocalJsonStorage:
     """Local JSON-file fallback storage for running locally without Redis."""
@@ -857,11 +1155,13 @@ class LocalJsonStorage:
         self.timezone = timezone
         self._lock = asyncio.Lock()
         self._data: dict[str, Any] = {
-            "seq": {"game": 0, "loan": 0},
+            "seq": {"game": 0, "loan": 0, "ext": 0},
             "games": {},
             "loans": {},
             "active_by_game": {},
             "auth_users": {},
+            "waitlist": {},
+            "ext_requests": {},
         }
 
     def _now_dt(self, now: datetime | None = None) -> datetime:
@@ -893,6 +1193,8 @@ class LocalJsonStorage:
                         "id": idx,
                         "name": name,
                         "is_active": True,
+                        "description": INITIAL_GAME_DESCRIPTIONS.get(name),
+                        "return_checklist": None,
                         "created_at": now_iso,
                     }
                 self._data["seq"]["game"] = len(INITIAL_GAMES)
@@ -1189,6 +1491,113 @@ class LocalJsonStorage:
                 changed = True
             if changed:
                 self._save()
+
+    async def update_game_info(
+        self,
+        game_id: int,
+        *,
+        description: str | None = None,
+        return_checklist: str | None = None,
+        update_description: bool = False,
+        update_checklist: bool = False,
+    ) -> GameWithStatus | None:
+        async with self._lock:
+            g = self._data["games"].get(str(game_id))
+            if not g:
+                return None
+            if update_description:
+                g["description"] = (description or "").strip() or None
+            if update_checklist:
+                g["return_checklist"] = (return_checklist or "").strip() or None
+            self._save()
+            return _game_with_status(g, self._active_loan_for_game(game_id))
+
+    async def subscribe_waitlist(self, game_id: int, user_id: int) -> bool:
+        async with self._lock:
+            wl = self._data.setdefault("waitlist", {})
+            subs: list[int] = wl.setdefault(str(game_id), [])
+            if user_id in subs:
+                return False
+            subs.append(user_id)
+            self._save()
+            return True
+
+    async def pop_waitlist(self, game_id: int) -> list[int]:
+        async with self._lock:
+            wl = self._data.setdefault("waitlist", {})
+            subs = [int(x) for x in wl.pop(str(game_id), [])]
+            if subs:
+                self._save()
+            return subs
+
+    async def create_extension_request(
+        self,
+        user_id: int,
+        user_name: str,
+        username: str | None,
+        loan_ids: list[int],
+        comment: str,
+        days: int = 7,
+    ) -> ExtensionRequest | None:
+        async with self._lock:
+            valid_loans: list[LoanRecord] = []
+            for lid in dict.fromkeys(loan_ids):
+                raw = self._data["loans"].get(str(lid))
+                if not raw:
+                    continue
+                rec = _dict_to_loan(raw)
+                if rec.user_id == user_id and rec.returned_at is None:
+                    valid_loans.append(rec)
+            if not valid_loans:
+                return None
+            valid_loans.sort(key=lambda l: (_game_sort_key(l.game_name), l.id))
+            seq = self._data["seq"]
+            req_id = int(seq.get("ext", 0)) + 1
+            seq["ext"] = req_id
+            payload = {
+                "id": req_id,
+                "user_id": user_id,
+                "user_name": user_name,
+                "username": username,
+                "loan_ids": [l.id for l in valid_loans],
+                "game_names": [l.game_name for l in valid_loans],
+                "comment": comment.strip(),
+                "days": days,
+                "status": "pending",
+                "created_at": self._now_iso(),
+            }
+            self._data.setdefault("ext_requests", {})[str(req_id)] = payload
+            self._save()
+            return _dict_to_ext_request(payload)
+
+    async def resolve_extension_request(
+        self,
+        request_id: int,
+        approve: bool,
+    ) -> tuple[ExtensionRequest | None, list[LoanRecord]]:
+        async with self._lock:
+            reqs = self._data.setdefault("ext_requests", {})
+            data = reqs.get(str(request_id))
+            if not data or data.get("status") != "pending":
+                return None, []
+            data["status"] = "approved" if approve else "rejected"
+            self._save()
+            resolved = _dict_to_ext_request(data)
+
+        if not approve:
+            return resolved, []
+        extended = await self.extend_loans_due_date(
+            list(resolved.loan_ids),
+            user_id=resolved.user_id,
+            days=resolved.days,
+        )
+        return resolved, extended
+
+    async def get_stats(self) -> CollectionStats:
+        active_games = await self.list_active_games_with_status()
+        async with self._lock:
+            all_loans = [_dict_to_loan(raw) for raw in self._data["loans"].values()]
+        return _compute_stats(active_games, all_loans)
 
 
 def create_storage(config: Config) -> RedisGameStorage | LocalJsonStorage:

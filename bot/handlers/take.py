@@ -17,6 +17,7 @@ from bot.keyboards import (
     main_menu_keyboard,
     take_comment_keyboard,
     take_games_keyboard,
+    waitlist_single_keyboard,
 )
 from bot.states import TakeGameStates
 from bot.utils import (
@@ -69,6 +70,13 @@ async def cb_game_taken_info(
             f"🔒 «{game.name}» сейчас у {borrower} до {due}",
             show_alert=True,
         )
+        if callback.message and game.borrower_id != callback.from_user.id:
+            await callback.message.answer(
+                f"🔒 <b>{html.escape(game.name)}</b> сейчас у {html.escape(borrower)} до {due}.\n"
+                f"Хотите получить уведомление, когда игра освободится?",
+                parse_mode="HTML",
+                reply_markup=waitlist_single_keyboard(game.id, game.name),
+            )
     else:
         await callback.answer("Эта игра уже освободилась! Обновите выбор.", show_alert=True)
 

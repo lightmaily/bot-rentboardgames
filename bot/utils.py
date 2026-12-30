@@ -5,8 +5,10 @@ import logging
 from datetime import date, datetime
 
 from aiogram import Bot
+from aiogram.types import InlineKeyboardMarkup
 
 from bot.config import Config
+from bot.storage import Storage
 
 logger = logging.getLogger(__name__)
 
@@ -112,14 +114,46 @@ async def send_photo_report(
             logger.exception("Failed to send photo report to chat_id=%s", chat_id)
 
 
-async def notify_admins(bot: Bot, config: Config, text: str) -> None:
-    """Send a text notification to all configured admins."""
+async def notify_admins(
+    bot: Bot,
+    config: Config,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    """Send a text notification (with optional inline keyboard) to all configured admins."""
     for admin_id in config.admin_ids:
         try:
             await bot.send_message(
                 chat_id=admin_id,
                 text=text,
                 parse_mode="HTML",
+                reply_markup=reply_markup,
             )
         except Exception:
             logger.exception("Failed to notify admin_id=%s", admin_id)
+
+
+async def notify_waitlist(
+    bot: Bot,
+    db: Storage,
+    returned_games: list[tuple[int, str]],
+    exclude_user_id: int | None = None,
+) -> None:
+    """Notify users waiting for returned games to become available."""
+    for game_id, game_name in returned_games:
+        subscribers = await db.pop_waitlist(game_id)
+        for uid in subscribers:
+            if exclude_user_id is not None and uid == exclude_user_id:
+                continue
+            try:
+                await bot.send_message(
+                    chat_id=uid,
+                    text=(
+                        f"🔔 <b>Игра освободилась!</b>\n\n"
+                        f"🎲 <b>{html.escape(game_name)}</b> снова свободна — "
+                        f"вы можете забрать её через «🎲 Взять игру»."
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                logger.exception("Failed to notify waitlist user_id=%s for game_id=%s", uid, game_id)

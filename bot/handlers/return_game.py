@@ -12,17 +12,19 @@ from bot.storage import Storage
 from bot.keyboards import (
     BTN_RETURN,
     MAIN_MENU_BUTTONS,
+    admin_ext_decision_keyboard,
     cancel_inline_keyboard,
     main_menu_keyboard,
     recall_comment_keyboard,
     return_comment_keyboard,
     return_games_keyboard,
 )
-from bot.states import RecallResponseStates, ReturnGameStates
+from bot.states import ExtensionRequestStates, RecallResponseStates, ReturnGameStates
 from bot.utils import (
     format_date_full,
     format_user_html,
     notify_admins,
+    notify_waitlist,
     parse_due_date,
     send_photo_report,
     toggle_selection,
@@ -90,47 +92,116 @@ async def cb_reminder_return_now(
 @router.callback_query(F.data.startswith("rem:ext:"))
 async def cb_reminder_extend_week(
     callback: CallbackQuery,
+    state: FSMContext,
     db: Storage,
-    config: Config,
-    bot: Bot,
 ) -> None:
     payload = callback.data.split(":", 2)[2]
     user = callback.from_user
 
+    active = await db.get_user_active_loans(user.id)
     if payload == "all":
-        active = await db.get_user_active_loans(user.id)
-        loan_ids = [loan.id for loan in active]
+        selected_loans = active
     else:
         try:
-            loan_ids = [int(x) for x in payload.split(",") if x]
+            wanted = {int(x) for x in payload.split(",") if x}
         except ValueError:
             await callback.answer("Некорректные данные кнопки.", show_alert=True)
             return
+        selected_loans = [loan for loan in active if loan.id in wanted]
 
-    extended = await db.extend_loans_due_date(loan_ids, user_id=user.id, days=7)
-    if not extended:
+    if not selected_loans:
         await callback.answer("Эти игры уже возвращены.", show_alert=True)
         if callback.message:
             await callback.message.edit_reply_markup(reply_markup=None)
         return
 
+    await state.clear()
+    await state.set_state(ExtensionRequestStates.waiting_comment)
+    await state.update_data(ext_loan_ids=[loan.id for loan in selected_loans])
+
     games_list = "\n".join(
-        f"• {html.escape(loan.game_name)} — до <b>{format_date_full(loan.due_date)}</b>"
-        for loan in extended
+        f"• <b>{html.escape(loan.game_name)}</b> (сейчас до {format_date_full(loan.due_date)})"
+        for loan in selected_loans
     )
-    await callback.answer("Срок продлён на 7 дней!")
+    await callback.answer()
     if callback.message:
-        await callback.message.edit_text(
-            f"⏳ <b>Срок возврата продлён на неделю!</b>\n\n{games_list}",
+        await callback.message.answer(
+            f"⏳ <b>Запрос на продление срока (+7 дней)</b>\n\n"
+            f"Игры:\n{games_list}\n\n"
+            f"Напишите комментарий для владельца (почему нужно продлить) — "
+            f"срок продлится после его подтверждения:",
             parse_mode="HTML",
+            reply_markup=cancel_inline_keyboard(),
         )
 
+
+@router.message(ExtensionRequestStates.waiting_comment, F.text, ~F.text.in_(MAIN_MENU_BUTTONS))
+async def process_extension_request_comment(
+    message: Message,
+    state: FSMContext,
+    db: Storage,
+    config: Config,
+    bot: Bot,
+) -> None:
+    user = message.from_user
+    if user is None:
+        return
+    comment = (message.text or "").strip()
+    if not comment:
+        await message.answer(
+            "Пожалуйста, напишите короткий комментарий для владельца:",
+            reply_markup=cancel_inline_keyboard(),
+        )
+        return
+
+    data = await state.get_data()
+    loan_ids: list[int] = list(data.get("ext_loan_ids", []))
+    req = await db.create_extension_request(
+        user_id=user.id,
+        user_name=user.full_name,
+        username=user.username,
+        loan_ids=loan_ids,
+        comment=comment,
+        days=7,
+    )
+    await state.clear()
+
+    if req is None:
+        await message.answer(
+            "Эти игры уже отмечены как возвращённые.",
+            reply_markup=main_menu_keyboard(is_admin=config.is_admin(user.id)),
+        )
+        return
+
+    games_bullets = "\n".join(f"• {html.escape(name)}" for name in req.game_names)
     user_label = format_user_html(user.full_name, user.username)
+
     await notify_admins(
         bot,
         config,
-        f"⏳ <b>Продление срока возврата</b>\n\n"
-        f"👤 {user_label} продлил(а) срок на 7 дней:\n{games_list}",
+        f"⏳ <b>Запрос на продление срока (+{req.days} дн.)</b>\n\n"
+        f"👤 От: {user_label}\n"
+        f"🎲 Игры:\n{games_bullets}\n"
+        f"💬 Комментарий: {html.escape(req.comment)}\n\n"
+        f"Подтвердить продление?",
+        reply_markup=admin_ext_decision_keyboard(req.id),
+    )
+
+    await message.answer(
+        f"📨 <b>Запрос на продление отправлен владельцу!</b>\n\n"
+        f"🎲 Игры:\n{games_bullets}\n"
+        f"💬 Ваш комментарий: {html.escape(req.comment)}\n\n"
+        f"Как только владелец подтвердит запрос, срок возврата продлится на 7 дней.",
+        parse_mode="HTML",
+        reply_markup=main_menu_keyboard(is_admin=config.is_admin(user.id)),
+    )
+
+
+@router.message(ExtensionRequestStates.waiting_comment, ~F.text.in_(MAIN_MENU_BUTTONS))
+async def process_extension_request_invalid(message: Message) -> None:
+    await message.answer(
+        "Пожалуйста, напишите текстовый комментарий для запроса продления:",
+        reply_markup=cancel_inline_keyboard(),
     )
 
 
@@ -185,12 +256,27 @@ async def cb_return_next(
 
     await state.update_data(selected_loan_ids=still_active)
     chosen_names = ", ".join(html.escape(loan_map[lid].game_name) for lid in still_active)
+
+    checklist_lines: list[str] = []
+    for lid in still_active:
+        g = await db.get_game_with_status(loan_map[lid].game_id)
+        if g and g.return_checklist:
+            checklist_lines.append(
+                f"• <b>{html.escape(g.name)}</b>: {html.escape(g.return_checklist)}"
+            )
+    checklist_block = (
+        "\n\n🧩 <b>Проверьте комплектность:</b>\n" + "\n".join(checklist_lines)
+        if checklist_lines
+        else ""
+    )
+
     await state.set_state(ReturnGameStates.waiting_photo)
     await callback.answer()
     if callback.message:
         await callback.message.edit_text(
             f"📸 <b>Шаг 2 из 3: Фотоотчёт возврата</b>\n\n"
-            f"Возвращаемые игры: <b>{chosen_names}</b>\n\n"
+            f"Возвращаемые игры: <b>{chosen_names}</b>"
+            f"{checklist_block}\n\n"
             f"Пришлите, пожалуйста, <b>фотографию</b> возвращённых игр "
             f"(подтверждение, что коробки на месте и в порядке — шаг обязательный).",
             parse_mode="HTML",
@@ -266,6 +352,12 @@ async def _finalize_return(
         f"{comment_line}"
     )
     await send_photo_report(bot, config, photo_file_id, report_caption)
+    await notify_waitlist(
+        bot,
+        db,
+        [(loan.game_id, loan.game_name) for loan in returned],
+        exclude_user_id=user_id,
+    )
 
     await reply_target.answer(
         f"✅ <b>Спасибо! Возврат оформлен.</b>\n\n"

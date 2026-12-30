@@ -23,5 +23,11 @@ class RecallResponseStates(StatesGroup):
     waiting_comment = State()
 
 
+class ExtensionRequestStates(StatesGroup):
+    waiting_comment = State()
+
+
 class AdminStates(StatesGroup):
     waiting_new_game_name = State()
+    waiting_game_description = State()
+    waiting_game_checklist = State()

@@ -201,6 +201,111 @@ async def test_update_loan_due_date_for_forced_recall(db: RedisGameStorage) -> N
     assert updated.last_reminder_type is None
 
 
+async def test_waitlist_subscribe_and_pop(db: RedisGameStorage) -> None:
+    games = await db.list_active_games_with_status()
+    gid = games[0].id
+
+    assert await db.subscribe_waitlist(gid, 101) is True
+    assert await db.subscribe_waitlist(gid, 101) is False  # duplicate suppressed
+    assert await db.subscribe_waitlist(gid, 202) is True
+
+    popped = await db.pop_waitlist(gid)
+    assert popped == [101, 202]
+    assert await db.pop_waitlist(gid) == []
+
+
+async def test_extension_request_requires_admin_approval(db: RedisGameStorage) -> None:
+    games = await db.list_active_games_with_status()
+    due = date(2026, 11, 10)
+    loans = await db.create_loans(
+        game_ids=[games[0].id, games[1].id],
+        user_id=601,
+        user_name="Олег",
+        username="oleg",
+        due_date=due,
+        take_photo_file_id="photo_o",
+    )
+
+    # Request 1 -> rejected: due_date must NOT change
+    req1 = await db.create_extension_request(
+        user_id=601,
+        user_name="Олег",
+        username="oleg",
+        loan_ids=[loans[0].id],
+        comment="Не успели доиграть",
+        days=7,
+    )
+    assert req1 is not None
+    resolved1, extended1 = await db.resolve_extension_request(req1.id, approve=False)
+    assert resolved1 is not None
+    assert resolved1.status == "rejected"
+    assert extended1 == []
+    active_after_reject = {l.id: l for l in await db.get_user_active_loans(601)}
+    assert active_after_reject[loans[0].id].due_date == due
+
+    # Request 2 -> approved: due_date extends by +7 days; second resolve is a no-op
+    req2 = await db.create_extension_request(
+        user_id=601,
+        user_name="Олег",
+        username="oleg",
+        loan_ids=[loans[0].id, loans[1].id],
+        comment="Очень просим до выходных",
+        days=7,
+    )
+    assert req2 is not None
+    resolved2, extended2 = await db.resolve_extension_request(req2.id, approve=True)
+    assert resolved2 is not None
+    assert resolved2.status == "approved"
+    assert len(extended2) == 2
+    assert all(l.due_date == date(2026, 11, 17) for l in extended2)
+
+    # Cannot approve the same request twice
+    dup_req, dup_ext = await db.resolve_extension_request(req2.id, approve=True)
+    assert dup_req is None
+    assert dup_ext == []
+
+
+async def test_game_description_checklist_and_stats(db: RedisGameStorage) -> None:
+    games = await db.list_active_games_with_status()
+    g0 = games[0]
+    assert g0.description  # seeded starter description present
+
+    updated = await db.update_game_info(
+        g0.id,
+        description="Новое описание",
+        return_checklist="Проверь 54 карты",
+        update_description=True,
+        update_checklist=True,
+    )
+    assert updated is not None
+    assert updated.description == "Новое описание"
+    assert updated.return_checklist == "Проверь 54 карты"
+
+    loans = await db.create_loans(
+        game_ids=[g0.id],
+        user_id=701,
+        user_name="Катя",
+        username="katya",
+        due_date=date(2026, 12, 10),
+        take_photo_file_id="photo_k",
+        now=datetime(2026, 12, 1, 12, 0, tzinfo=TZ),
+    )
+    await db.return_loans(
+        loan_ids=[loans[0].id],
+        user_id=701,
+        return_photo_file_id="photo_k_ret",
+        now=datetime(2026, 12, 5, 12, 0, tzinfo=TZ),
+    )
+
+    stats = await db.get_stats()
+    assert stats.total_games == 10
+    assert stats.total_loans == 1
+    assert stats.completed_loans == 1
+    assert stats.avg_days_held == 4.0
+    assert stats.top_games[0] == (g0.name, 1)
+    assert stats.top_borrowers[0] == ("Катя (@katya)", 1)
+
+
 async def test_take_and_partial_return_flow(db: RedisGameStorage) -> None:
     games = await db.list_active_games_with_status()
     g1, g2 = games[0], games[1]
